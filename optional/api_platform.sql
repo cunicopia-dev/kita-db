@@ -1,29 +1,44 @@
--- kita-db migration: 05_api_platform.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: api_platform
+-- tables: kita_api_logs
+-- extends: kita_app_settings (seeds key api_rate_limits)
+-- pairs with: kita-auth (authorizer logs every request here), kita-api (rate-limit headers)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- Per-request API log, rate limiting (daily + hourly windows per tier), and
+-- monitoring views (recent errors, popular endpoints, usage, rate-limit status).
+-- Rate limits are config in kita_app_settings.api_rate_limits:
+--   {"enabled": true, "tiers": {"free": {"daily_limit": n, "hourly_limit": n}, ...}}
+-- A tier with no entry is unlimited. API keys themselves are core.
+--
+-- kita-auth wiring: point the authorizer's log_request() at
+--   SELECT app.kita_log_auth_request(auth_method, user_ref, key_hash, path)
+-- It accepts kita-auth's auth_method values (guest, firebase, service,
+-- api_key) and a Firebase uid or a user uuid as user_ref.
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh api_platform
 
 SET statement_timeout = 0;
-
 -- ----------------------------------------------------------------------
 -- Function: app.check_api_rate_limit
 CREATE OR REPLACE FUNCTION app.check_api_rate_limit(p_user_id uuid, p_tier text DEFAULT 'free'::text, OUT within_limit boolean, OUT daily_count integer, OUT daily_limit integer, OUT hourly_count integer, OUT hourly_limit integer, OUT reset_at_daily timestamp with time zone, OUT reset_at_hourly timestamp with time zone) RETURNS record
     LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     v_rate_config JSONB;
     v_feature_enabled BOOLEAN;
 BEGIN
-    -- Get rate limits from feature flag metadata
+    -- Get rate limits from kita_app_settings.api_rate_limits
     SELECT
-        main_enabled,
-        feature_metadata->p_tier
+        COALESCE((value->>'enabled')::boolean, true),
+        value->'tiers'->p_tier
     INTO
         v_feature_enabled,
         v_rate_config
-    FROM app.kita_feature_flags
-    WHERE feature_key = 'api_rate_limiting';
+    FROM app.kita_app_settings
+    WHERE key = 'api_rate_limits';
 
-    -- If feature disabled or no config found, allow unlimited
+    -- If disabled, or no config for this tier, allow unlimited
     IF v_feature_enabled IS FALSE OR v_rate_config IS NULL THEN
         within_limit := true;
         daily_limit := -1;
@@ -66,38 +81,13 @@ BEGIN
 END;
 $$;
 
-COMMENT ON FUNCTION app.check_api_rate_limit(p_user_id uuid, p_tier text, OUT within_limit boolean, OUT daily_count integer, OUT daily_limit integer, OUT hourly_count integer, OUT hourly_limit integer, OUT reset_at_daily timestamp with time zone, OUT reset_at_hourly timestamp with time zone) IS 'Checks if user is within API rate limits based on tier. Returns counts and limits for rate limit headers. Feature flag driven.';
-
--- ----------------------------------------------------------------------
--- Function: app.cleanup_expired_api_keys
-CREATE OR REPLACE FUNCTION app.cleanup_expired_api_keys() RETURNS integer
-    LANGUAGE plpgsql SECURITY DEFINER
-    AS $$
-DECLARE
-    v_count INTEGER;
-BEGIN
-    UPDATE app.kita_api_keys
-    SET
-        is_active = false,
-        revoked_at = CURRENT_TIMESTAMP,
-        revoked_reason = 'Expired automatically'
-    WHERE is_active = true
-        AND expires_at IS NOT NULL
-        AND expires_at < CURRENT_TIMESTAMP
-        AND revoked_at IS NULL;
-
-    GET DIAGNOSTICS v_count = ROW_COUNT;
-
-    RETURN v_count;
-END;
-$$;
-
-COMMENT ON FUNCTION app.cleanup_expired_api_keys() IS 'Deactivates expired API keys. Should be run periodically via cron job.';
+COMMENT ON FUNCTION app.check_api_rate_limit(p_user_id uuid, p_tier text, OUT within_limit boolean, OUT daily_count integer, OUT daily_limit integer, OUT hourly_count integer, OUT hourly_limit integer, OUT reset_at_daily timestamp with time zone, OUT reset_at_hourly timestamp with time zone) IS 'Checks if user is within API rate limits based on tier. Returns counts and limits for rate limit headers. Config: kita_app_settings key api_rate_limits.';
 
 -- ----------------------------------------------------------------------
 -- Function: app.cleanup_old_api_logs
 CREATE OR REPLACE FUNCTION app.cleanup_old_api_logs(p_days_to_keep integer DEFAULT 90) RETURNS integer
     LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     v_count INTEGER;
@@ -114,28 +104,10 @@ $$;
 COMMENT ON FUNCTION app.cleanup_old_api_logs(p_days_to_keep integer) IS 'Deletes API logs older than N days (default 90). Should be run periodically via cron job.';
 
 -- ----------------------------------------------------------------------
--- Function: app.cleanup_old_webhook_claims
-CREATE OR REPLACE FUNCTION app.cleanup_old_webhook_claims(retention_days integer DEFAULT 30) RETURNS integer
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    deleted_count INTEGER;
-BEGIN
-    DELETE FROM app.kita_webhook_claims
-    WHERE claimed_at < NOW() - (retention_days || ' days')::INTERVAL
-    AND status IN ('completed', 'failed');
-
-    GET DIAGNOSTICS deleted_count = ROW_COUNT;
-    RETURN deleted_count;
-END;
-$$;
-
-COMMENT ON FUNCTION app.cleanup_old_webhook_claims(retention_days integer) IS 'Removes webhook claims older than retention_days. Call periodically to prevent table bloat.';
-
--- ----------------------------------------------------------------------
 -- Function: app.get_rate_limit_info
 CREATE OR REPLACE FUNCTION app.get_rate_limit_info(p_user_id uuid, p_tier text) RETURNS TABLE(limit_type text, current_count integer, max_limit integer, remaining integer, reset_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     v_result RECORD;
@@ -165,38 +137,10 @@ $$;
 COMMENT ON FUNCTION app.get_rate_limit_info(p_user_id uuid, p_tier text) IS 'Returns rate limit status for populating response headers (X-RateLimit-Remaining, etc.). Returns both daily and hourly windows.';
 
 -- ----------------------------------------------------------------------
--- Function: app.get_user_api_keys
-CREATE OR REPLACE FUNCTION app.get_user_api_keys(p_user_id uuid, p_include_revoked boolean DEFAULT false) RETURNS TABLE(api_key_id uuid, key_prefix text, key_name text, environment text, scopes jsonb, is_active boolean, created_at timestamp with time zone, last_used_at timestamp with time zone, expires_at timestamp with time zone, revoked_at timestamp with time zone, revoked_reason text, usage_count bigint)
-    LANGUAGE plpgsql SECURITY DEFINER
-    AS $$
-BEGIN
-    RETURN QUERY
-    SELECT
-        k.api_key_id,
-        k.key_prefix,
-        k.key_name,
-        k.environment,
-        k.scopes,
-        k.is_active,
-        k.created_at,
-        k.last_used_at,
-        k.expires_at,
-        k.revoked_at,
-        k.revoked_reason,
-        k.usage_count
-    FROM app.kita_api_keys k
-    WHERE k.user_id = p_user_id
-        AND (p_include_revoked = true OR k.revoked_at IS NULL)
-    ORDER BY k.created_at DESC;
-END;
-$$;
-
-COMMENT ON FUNCTION app.get_user_api_keys(p_user_id uuid, p_include_revoked boolean) IS 'Lists user API keys with masked data (never returns key_hash). Used for dashboard display.';
-
--- ----------------------------------------------------------------------
 -- Function: app.log_api_request
 CREATE OR REPLACE FUNCTION app.log_api_request(p_request_id text, p_user_id uuid, p_auth_method text, p_api_key_id uuid DEFAULT NULL::uuid, p_http_method text DEFAULT 'GET'::text, p_path text DEFAULT '/'::text, p_query_string text DEFAULT NULL::text, p_status_code integer DEFAULT NULL::integer, p_latency_ms integer DEFAULT NULL::integer, p_ip_address inet DEFAULT NULL::inet, p_user_agent text DEFAULT NULL::text, p_environment text DEFAULT 'prod'::text, p_error_type text DEFAULT NULL::text, p_error_message text DEFAULT NULL::text, p_api_version text DEFAULT 'v1'::text, p_edge_request_id text DEFAULT NULL::text) RETURNS bigint
     LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     v_log_id BIGINT;
@@ -249,12 +193,13 @@ COMMENT ON FUNCTION app.log_api_request(p_request_id text, p_user_id uuid, p_aut
 -- Function: app.log_api_request_auth
 CREATE OR REPLACE FUNCTION app.log_api_request_auth(p_request_id text, p_auth_method text, p_auth_provider_id text DEFAULT NULL::text, p_user_id uuid DEFAULT NULL::uuid, p_key_hash text DEFAULT NULL::text, p_http_method text DEFAULT 'GET'::text, p_path text DEFAULT '/'::text, p_query_string text DEFAULT NULL::text, p_status_code integer DEFAULT NULL::integer, p_latency_ms integer DEFAULT NULL::integer, p_ip_address inet DEFAULT NULL::inet, p_user_agent text DEFAULT NULL::text, p_environment text DEFAULT 'prod'::text, p_error_type text DEFAULT NULL::text, p_error_message text DEFAULT NULL::text, p_api_version text DEFAULT 'v1'::text, p_edge_request_id text DEFAULT NULL::text) RETURNS bigint
     LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
     AS $$
 DECLARE
     v_user_id    uuid := p_user_id;
     v_api_key_id uuid := NULL;
 BEGIN
-    -- Resolve the the auth provider uid to our user_id when the caller could not.
+    -- Resolve the auth provider uid to our user_id when the caller could not.
     IF v_user_id IS NULL AND p_auth_provider_id IS NOT NULL THEN
         SELECT user_id INTO v_user_id
         FROM app.kita_users
@@ -290,7 +235,7 @@ BEGIN
 END;
 $$;
 
-COMMENT ON FUNCTION app.log_api_request_auth(p_request_id text, p_auth_method text, p_auth_provider_id text, p_user_id uuid, p_key_hash text, p_http_method text, p_path text, p_query_string text, p_status_code integer, p_latency_ms integer, p_ip_address inet, p_user_agent text, p_environment text, p_error_type text, p_error_message text, p_api_version text, p_edge_request_id text) IS 'Authorizer-facing wrapper over log_api_request(). Resolves user_id from a the auth provider auth_provider_id and api_key_id from a key_hash, so the Lambda logs a request in one round trip. See issue #313.';
+COMMENT ON FUNCTION app.log_api_request_auth(p_request_id text, p_auth_method text, p_auth_provider_id text, p_user_id uuid, p_key_hash text, p_http_method text, p_path text, p_query_string text, p_status_code integer, p_latency_ms integer, p_ip_address inet, p_user_agent text, p_environment text, p_error_type text, p_error_message text, p_api_version text, p_edge_request_id text) IS 'Authorizer-facing wrapper over log_api_request(). Resolves user_id from an auth_provider_id and api_key_id from a key_hash, so the Lambda logs a request in one round trip.';
 
 -- ----------------------------------------------------------------------
 -- Table: app.kita_api_logs
@@ -313,11 +258,11 @@ CREATE TABLE IF NOT EXISTS app.kita_api_logs (
     error_message text,
     api_version text DEFAULT 'v1'::text,
     edge_request_id text,
-    CONSTRAINT kita_api_logs_auth_method_check CHECK ((auth_method = ANY (ARRAY['jwt'::text, 'api_key'::text, 'service_key'::text, 'anonymous'::text]))),
+    CONSTRAINT kita_api_logs_auth_method_check CHECK ((auth_method = ANY (ARRAY['jwt'::text, 'firebase'::text, 'api_key'::text, 'service_key'::text, 'service'::text, 'anonymous'::text, 'guest'::text]))),
     CONSTRAINT kita_api_logs_environment_check CHECK ((environment = ANY (ARRAY['dev'::text, 'prod'::text])))
 );
 
-COMMENT ON COLUMN app.kita_api_logs.user_id IS 'Resolved the application user_id. NULL for anonymous/guest requests, which carry no identity. Use auth_method to tell guest traffic from authenticated.';
+COMMENT ON COLUMN app.kita_api_logs.user_id IS 'Resolved application user_id. NULL for anonymous/guest requests, which carry no identity. Use auth_method to tell guest traffic from authenticated.';
 
 -- ----------------------------------------------------------------------
 -- View: app.kita_api_errors_recent
@@ -339,46 +284,6 @@ CREATE OR REPLACE VIEW app.kita_api_errors_recent AS
  LIMIT 1000;
 
 COMMENT ON VIEW app.kita_api_errors_recent IS 'Recent API errors (last 24 hours). Used for monitoring and alerting.';
-
--- ----------------------------------------------------------------------
--- Table: app.kita_api_keys
-CREATE TABLE IF NOT EXISTS app.kita_api_keys (
-    api_key_id uuid DEFAULT gen_random_uuid() NOT NULL,
-    user_id uuid NOT NULL,
-    key_hash text NOT NULL,
-    key_prefix text NOT NULL,
-    key_name text NOT NULL,
-    environment text DEFAULT 'prod'::text NOT NULL,
-    scopes jsonb DEFAULT '{"read": true, "write": false}'::jsonb,
-    is_active boolean DEFAULT true,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    last_used_at timestamp with time zone,
-    expires_at timestamp with time zone,
-    revoked_at timestamp with time zone,
-    revoked_reason text,
-    created_from_ip inet,
-    last_used_from_ip inet,
-    usage_count bigint DEFAULT 0,
-    user_agent text,
-    notes text,
-    CONSTRAINT kita_api_keys_environment_check CHECK ((environment = ANY (ARRAY['dev'::text, 'prod'::text])))
-);
-
--- ----------------------------------------------------------------------
--- View: app.kita_api_key_stats
-CREATE OR REPLACE VIEW app.kita_api_key_stats AS
- SELECT count(*) FILTER (WHERE ((is_active = true) AND (revoked_at IS NULL))) AS active_keys,
-    count(*) FILTER (WHERE (revoked_at IS NOT NULL)) AS revoked_keys,
-    count(*) FILTER (WHERE ((expires_at IS NOT NULL) AND (expires_at < CURRENT_TIMESTAMP))) AS expired_keys,
-    count(DISTINCT user_id) FILTER (WHERE (is_active = true)) AS users_with_keys,
-    sum(usage_count) AS total_usage,
-    avg(usage_count) FILTER (WHERE (is_active = true)) AS avg_usage_per_key,
-    max(last_used_at) AS most_recent_usage,
-    count(*) FILTER (WHERE (environment = 'dev'::text)) AS dev_keys,
-    count(*) FILTER (WHERE (environment = 'prod'::text)) AS prod_keys
-   FROM app.kita_api_keys;
-
-COMMENT ON VIEW app.kita_api_key_stats IS 'Aggregate statistics for API key usage monitoring.';
 
 CREATE SEQUENCE IF NOT EXISTS app.kita_api_logs_log_id_seq
     START WITH 1
@@ -405,7 +310,7 @@ CREATE OR REPLACE VIEW app.kita_api_popular_endpoints AS
   ORDER BY (count(*)) DESC
  LIMIT 100;
 
-COMMENT ON VIEW app.kita_api_popular_endpoints IS 'Endpoint traffic over the last 7 days. success_rate is NULL when no row for that path recorded a status_code; compare it against measured_count before reading it. See issue #313.';
+COMMENT ON VIEW app.kita_api_popular_endpoints IS 'Endpoint traffic over the last 7 days. success_rate is NULL when no row for that path recorded a status_code; compare it against measured_count before reading it.';
 
 -- ----------------------------------------------------------------------
 -- View: app.kita_api_rate_limit_status
@@ -418,23 +323,12 @@ CREATE OR REPLACE VIEW app.kita_api_rate_limit_status AS
           WHERE (kita_api_logs.auth_method = 'api_key'::text)
           GROUP BY kita_api_logs.user_id
         ), tier_limits AS (
-         SELECT 'free'::text AS tier_name,
-            (((kita_feature_flags.feature_metadata -> 'free'::text) ->> 'daily_limit'::text))::integer AS daily_limit,
-            (((kita_feature_flags.feature_metadata -> 'free'::text) ->> 'hourly_limit'::text))::integer AS hourly_limit
-           FROM app.kita_feature_flags
-          WHERE ((kita_feature_flags.feature_key)::text = 'api_rate_limiting'::text)
-        UNION ALL
-         SELECT 'pro'::text AS tier_name,
-            (((kita_feature_flags.feature_metadata -> 'pro'::text) ->> 'daily_limit'::text))::integer AS daily_limit,
-            (((kita_feature_flags.feature_metadata -> 'pro'::text) ->> 'hourly_limit'::text))::integer AS hourly_limit
-           FROM app.kita_feature_flags
-          WHERE ((kita_feature_flags.feature_key)::text = 'api_rate_limiting'::text)
-        UNION ALL
-         SELECT 'elite'::text AS tier_name,
-            (((kita_feature_flags.feature_metadata -> 'elite'::text) ->> 'daily_limit'::text))::integer AS daily_limit,
-            (((kita_feature_flags.feature_metadata -> 'elite'::text) ->> 'hourly_limit'::text))::integer AS hourly_limit
-           FROM app.kita_feature_flags
-          WHERE ((kita_feature_flags.feature_key)::text = 'api_rate_limiting'::text)
+         SELECT t.key AS tier_name,
+            ((t.value ->> 'daily_limit'::text))::integer AS daily_limit,
+            ((t.value ->> 'hourly_limit'::text))::integer AS hourly_limit
+           FROM app.kita_app_settings s,
+            LATERAL jsonb_each((s.value -> 'tiers'::text)) t(key, value)
+          WHERE (s.key = 'api_rate_limits'::text)
         )
  SELECT u.user_id,
     u.email,
@@ -484,67 +378,15 @@ CREATE OR REPLACE VIEW app.kita_api_usage_stats AS
 
 COMMENT ON VIEW app.kita_api_usage_stats IS 'Daily API usage statistics for the last 30 days. Used for monitoring and analytics dashboards.';
 
--- ----------------------------------------------------------------------
--- Table: app.kita_webhook_claims
-CREATE TABLE IF NOT EXISTS app.kita_webhook_claims (
-    event_id character varying(255) NOT NULL,
-    event_type character varying(100) NOT NULL,
-    provider character varying(50) NOT NULL,
-    claimed_at timestamp with time zone DEFAULT now() NOT NULL,
-    completed_at timestamp with time zone,
-    status character varying(50) DEFAULT 'processing'::character varying NOT NULL,
-    error_message text,
-    raw_event_type character varying(100),
-    CONSTRAINT valid_status CHECK (((status)::text = ANY ((ARRAY['processing'::character varying, 'completed'::character varying, 'failed'::character varying])::text[])))
-);
-
-COMMENT ON TABLE app.kita_webhook_claims IS 'Tracks webhook processing to prevent duplicate handling. Claims expire after 5 minutes if not completed. Uses claim-before-process pattern for idempotency.';
-
-COMMENT ON COLUMN app.kita_webhook_claims.event_id IS 'Unique event ID from the payment provider (e.g., evt_xxx)';
-
-COMMENT ON COLUMN app.kita_webhook_claims.status IS 'processing = claimed but not yet done, completed = successfully processed, failed = processing error';
-
 ALTER TABLE ONLY app.kita_api_logs ALTER COLUMN log_id SET DEFAULT nextval('app.kita_api_logs_log_id_seq'::regclass);
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_api_keys_key_hash_key') THEN
-        ALTER TABLE ONLY app.kita_api_keys
-    ADD CONSTRAINT kita_api_keys_key_hash_key UNIQUE (key_hash);
-    END IF;
-END $$;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_api_keys_pkey') THEN
-        ALTER TABLE ONLY app.kita_api_keys
-    ADD CONSTRAINT kita_api_keys_pkey PRIMARY KEY (api_key_id);
-    END IF;
-END $$;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_api_logs_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_api_logs_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_api_logs
     ADD CONSTRAINT kita_api_logs_pkey PRIMARY KEY (log_id);
     END IF;
 END $$;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_webhook_claims_pkey') THEN
-        ALTER TABLE ONLY app.kita_webhook_claims
-    ADD CONSTRAINT kita_webhook_claims_pkey PRIMARY KEY (event_id);
-    END IF;
-END $$;
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_expired ON app.kita_api_keys USING btree (expires_at) WHERE ((is_active = true) AND (expires_at IS NOT NULL));
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash_active ON app.kita_api_keys USING btree (key_hash) WHERE ((is_active = true) AND (revoked_at IS NULL));
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON app.kita_api_keys USING btree (key_prefix);
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON app.kita_api_keys USING btree (user_id);
 
 CREATE INDEX IF NOT EXISTS idx_api_logs_api_key ON app.kita_api_logs USING btree (api_key_id, "timestamp" DESC) WHERE (api_key_id IS NOT NULL);
 
@@ -558,10 +400,43 @@ CREATE INDEX IF NOT EXISTS idx_api_logs_status ON app.kita_api_logs USING btree 
 
 CREATE INDEX IF NOT EXISTS idx_api_logs_user_timestamp ON app.kita_api_logs USING btree (user_id, "timestamp" DESC);
 
-CREATE INDEX IF NOT EXISTS idx_webhook_claims_claimed_at ON app.kita_webhook_claims USING btree (claimed_at);
+-- ----------------------------------------------------------------------
+-- Function: app.kita_log_auth_request
+-- Matches kita-auth's authorizer call shape: log_request(auth_method,
+-- user_ref, key_hash, path). user_ref is a user uuid, a Firebase uid, or a
+-- service principal; anything that is not a uuid is resolved through
+-- kita_users.auth_provider_id (no match = NULL user, still logged).
+CREATE OR REPLACE FUNCTION app.kita_log_auth_request(p_auth_method text, p_user_ref text DEFAULT NULL::text, p_key_hash text DEFAULT NULL::text, p_path text DEFAULT '/'::text) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $$
+DECLARE
+    v_user_id uuid := NULL;
+BEGIN
+    IF p_user_ref ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        v_user_id := p_user_ref::uuid;
+    END IF;
 
-CREATE INDEX IF NOT EXISTS idx_webhook_claims_provider ON app.kita_webhook_claims USING btree (provider, claimed_at DESC);
+    RETURN app.log_api_request_auth(
+        p_request_id       => gen_random_uuid()::text,
+        p_auth_method      => p_auth_method,
+        p_auth_provider_id => CASE WHEN v_user_id IS NULL THEN p_user_ref END,
+        p_user_id          => v_user_id,
+        p_key_hash         => p_key_hash,
+        p_path             => COALESCE(p_path, '/')
+    );
+END;
+$$;
 
-CREATE INDEX IF NOT EXISTS idx_webhook_claims_status ON app.kita_webhook_claims USING btree (status);
+COMMENT ON FUNCTION app.kita_log_auth_request(p_auth_method text, p_user_ref text, p_key_hash text, p_path text) IS 'kita-auth authorizer entry point: SELECT app.kita_log_auth_request(auth_method, user_ref, key_hash, path). Best-effort by contract: the caller swallows errors.';
 
-
+-- --------------------------------------------------------------------------
+-- Seed: default per-tier API rate limits. Edit the row, not this file.
+-- --------------------------------------------------------------------------
+INSERT INTO app.kita_app_settings (key, value, description)
+VALUES ('api_rate_limits',
+        '{"enabled": true,
+          "tiers": {"free": {"daily_limit": 1000, "hourly_limit": 100},
+                    "pro": {"daily_limit": 100000, "hourly_limit": 10000}}}'::jsonb,
+        'Per-tier API key rate limits. Read by app.check_api_rate_limit() and app.kita_api_rate_limit_status. A tier with no entry is unlimited.')
+ON CONFLICT (key) DO NOTHING;

@@ -1,8 +1,21 @@
--- kita-db migration: 06_alerts.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: alerts
+-- tables: kita_alert_subscriptions, kita_alert_history, kita_sms_actions, kita_phone_pool, kita_phone_pool_assignments
+-- extends: kita_users (+sms_opted_in, +phone_number, +phone_pool_assignment_id, +sms_opt_in_date, +sms_opt_out_date)
+-- pairs with: kita-email (email delivery), kita-digest (batched alert digests), kita-batch (the matcher job)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- User alert subscriptions (jsonb event criteria, delivery method), delivery
+-- history with opened/read state, SMS consent tracking for compliance, and a
+-- shared pool of sending phone numbers.
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh alerts
 
 SET statement_timeout = 0;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS sms_opted_in boolean DEFAULT false NOT NULL;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS phone_number character varying(20);
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS phone_pool_assignment_id uuid;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS sms_opt_in_date timestamp with time zone;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS sms_opt_out_date timestamp with time zone;
 
 -- ----------------------------------------------------------------------
 -- Function: app.delete_user_alert_subscription
@@ -169,6 +182,8 @@ CREATE TABLE IF NOT EXISTS app.kita_sms_actions (
 
 -- ----------------------------------------------------------------------
 -- View: app.kita_user_alerts_view
+-- Active subscriptions of usable accounts. Tier gating is product policy:
+-- filter on subscription_tier in the caller.
 CREATE OR REPLACE VIEW app.kita_user_alerts_view AS
  SELECT am.alert_subscription_id,
     am.user_id,
@@ -179,17 +194,15 @@ CREATE OR REPLACE VIEW app.kita_user_alerts_view AS
     am.created_at,
     am.updated_at,
     am.last_triggered_at,
-    1 AS max_subscriptions,
-    am.is_active AS alert_type_enabled,
     ud.subscription_tier,
     ud.email
    FROM (app.kita_alert_subscriptions am
      JOIN app.kita_users ud ON ((am.user_id = ud.user_id)))
-  WHERE ((am.is_active = true) AND ((ud.subscription_tier)::text = 'pro'::text) AND (ud.account_locked IS FALSE));
+  WHERE ((am.is_active = true) AND (ud.account_locked IS FALSE) AND (ud.deleted_at IS NULL));
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_history_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_history_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_alert_history
     ADD CONSTRAINT kita_alert_history_pkey PRIMARY KEY (alert_history_id);
     END IF;
@@ -197,7 +210,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_manager_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_manager_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_alert_subscriptions
     ADD CONSTRAINT kita_alert_manager_pkey PRIMARY KEY (alert_subscription_id);
     END IF;
@@ -205,7 +218,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_manager_user_id_subscription_name_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_manager_user_id_subscription_name_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_alert_subscriptions
     ADD CONSTRAINT kita_alert_manager_user_id_subscription_name_key UNIQUE (user_id, subscription_name);
     END IF;
@@ -213,7 +226,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_assignments_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_assignments_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_phone_pool_assignments
     ADD CONSTRAINT kita_phone_pool_assignments_pkey PRIMARY KEY (assignment_id);
     END IF;
@@ -221,7 +234,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_phone_number_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_phone_number_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_phone_pool
     ADD CONSTRAINT kita_phone_pool_phone_number_key UNIQUE (phone_number);
     END IF;
@@ -229,7 +242,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_phone_pool
     ADD CONSTRAINT kita_phone_pool_pkey PRIMARY KEY (phone_pool_id);
     END IF;
@@ -237,7 +250,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_sms_actions_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_sms_actions_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_sms_actions
     ADD CONSTRAINT kita_sms_actions_pkey PRIMARY KEY (action_id);
     END IF;
@@ -255,14 +268,56 @@ CREATE INDEX IF NOT EXISTS idx_kita_sms_actions_type ON app.kita_sms_actions USI
 
 CREATE INDEX IF NOT EXISTS idx_kita_sms_actions_user_id ON app.kita_sms_actions USING btree (user_id, created_at DESC);
 
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_history_alert_subscription_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_alert_history
+    ADD CONSTRAINT kita_alert_history_alert_subscription_id_fkey FOREIGN KEY (alert_subscription_id) REFERENCES app.kita_alert_subscriptions(alert_subscription_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_history_user_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_alert_history
+    ADD CONSTRAINT kita_alert_history_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.kita_users(user_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_alert_manager_user_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_alert_subscriptions
+    ADD CONSTRAINT kita_alert_manager_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.kita_users(user_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_assignments_phone_pool_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_phone_pool_assignments
+    ADD CONSTRAINT kita_phone_pool_assignments_phone_pool_id_fkey FOREIGN KEY (phone_pool_id) REFERENCES app.kita_phone_pool(phone_pool_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_phone_pool_assignments_user_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_phone_pool_assignments
+    ADD CONSTRAINT kita_phone_pool_assignments_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.kita_users(user_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
-
-
-
-
-
-
+-- from 06_alerts.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_sms_actions_user_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_sms_actions
+    ADD CONSTRAINT kita_sms_actions_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.kita_users(user_id) ON DELETE CASCADE;
+    END IF;
+END $$;

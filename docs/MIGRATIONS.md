@@ -1,64 +1,57 @@
-# Migration numbering convention
+# Migration conventions
 
-Copied from a production system that ran 100+ migrations across two years
-without a migration-state table. It works because the rules are simple and
-the files are idempotent.
+This convention comes from a production system that ran more than 100
+migrations over two years without a migration-state table. It works because
+the rules are simple and every file is idempotent.
 
 ## The mechanism
 
-`00_deploy.sh` runs `migrations/*.sql` in **lexicographic order** with
-`psql -v ON_ERROR_STOP=1`. That's the whole runner. Lexicographic order is
-the execution order — this is load-bearing, not cosmetic.
+`deploy.sh` runs `core/*.sql` in **lexicographic order**, then each named
+`optional/<pack>.sql`. It uses `psql -v ON_ERROR_STOP=1`. That is the whole
+runner. Every deploy re-applies every selected file.
 
-## Number ranges
+## Layout
 
-| Range | Purpose |
-|-------|---------|
-| `01` | DB setup: extensions, schemas (never roles — see below) |
-| `02` | DBA maintenance views and diagnostics |
-| `03` | User management: users, tiers, subscriptions, auth-adjacent tables |
-| `04` | Feature flags |
-| `05` | API platform: keys, request logs, webhook idempotency |
-| `06` | Alerts & notifications |
-| `07` | Social / outbound posting |
-| `08` | Legal documents |
-| `09` | Affiliates |
-| `10` | AI chat: conversations, limits, usage metering |
-| `11` | Data quality framework |
-| `12` | SEO / programmatic pages |
-| `13` | Platform misc: activity feed, reports, caches, growth metrics |
-| `80` | Foreign keys: ALL cross-table FK constraints, applied after every table exists |
-| `90–99` | Reserved: experimental / product-specific tables. Framework users put domain tables here. |
+| Path | Contents |
+|---|---|
+| `core/01_setup.sql` | Extensions and the `app` schema. Never roles. |
+| `core/02_dba.sql` | DBA diagnostic views. |
+| `core/03_users.sql` | `kita_users`, `kita_api_keys`, key functions. |
+| `core/04_app_settings.sql` | `kita_app_settings`. |
+| `optional/<pack>.sql` | One self-contained pack per file. It needs only core. |
+
+Core stays small. A table goes into core only if nearly every product needs
+it on day one. Everything else becomes a pack.
 
 ## Rules
 
-1. **Numbers are claimed in the repo, not in the DB.** There is no
-   `schema_migrations` table. Before writing a new migration, `ls
-   migrations/` and take the next free number in the right range.
-2. **Suffixed files attach to their parent** (`04a` sorts after `04`, before
-   `05`). Use a suffix when a change logically belongs to an existing
-   migration but was written later. Warning: `10a` sorts after `10` and
-   before `100` — with two-digit numbers this is fine; never introduce a
-   third digit without renaming the range.
-3. **Every migration must be idempotent.** `CREATE TABLE IF NOT EXISTS`,
-   `CREATE OR REPLACE VIEW/FUNCTION`, `ALTER TABLE ... ADD CONSTRAINT`
-   guarded or written to tolerate re-runs, seeds with `ON CONFLICT DO
-   NOTHING`. The deploy script re-runs everything; a non-idempotent file
-   breaks every future deploy.
-4. **One concern per file.** A migration that touches users and billing is
-   two migrations.
-5. **Never edit a deployed migration to change history.** Write a new
-   numbered file. (During local development before first deploy, anything
-   goes.)
-6. **Roles are not in migrations.** The original system learned this the
-   hard way: role names differ per environment. Create roles in your
-   provisioning layer (Terraform, Ansible, cloud console), not here.
+1. **Every file must be idempotent.** Use `CREATE TABLE IF NOT EXISTS`,
+   `CREATE OR REPLACE VIEW/FUNCTION`, `ADD COLUMN IF NOT EXISTS`,
+   `ADD CONSTRAINT` inside a `pg_constraint` guard (scope the guard to
+   `connamespace = 'app'::regnamespace`), and seeds with `ON CONFLICT DO
+   NOTHING`. A file that is not idempotent breaks every later deploy.
+   `scripts/verify.sh` catches this.
+2. **Packs depend only on core.** A pack can extend `kita_users` with
+   `ADD COLUMN IF NOT EXISTS`. A pack must never require another pack. For
+   a cross-pack reference, use a soft reference: a plain column and a
+   comment, with no FK.
+3. **Every file declares its tables.** Line 2 of the file is
+   `-- tables: a, b, c`, or `(none)`. `verify.sh` compares this line with
+   the database.
+4. **One concern per file.** Core files are numbered. Packs are named for
+   their job.
+5. **Change a deployed file only in a way that re-runs cleanly.** To add a
+   column, add an `ADD COLUMN IF NOT EXISTS`. Do not edit the
+   `CREATE TABLE` column list, because existing databases never see that
+   change. To change a view or function signature, drop and re-create it
+   in the same file, or give it a new name.
+6. **Roles are not in migrations.** Role names differ per environment.
+   Create them in your provisioning layer.
+7. **Product tables live in the product repo.** Give them the product's own
+   prefix. Apply them after `deploy.sh`, with the same idempotent style.
 
-## Why no migration-state table
+## Why there is no migration-state table
 
-Two writers once claimed the same number on the same day in the source
-system. The fix wasn't tooling — it was rule 1: re-check `ls migrations/`
-immediately before writing, and treat the filesystem as the registry.
-For a framework used by small teams, the filesystem registry plus
-idempotent files has fewer moving parts than Alembic/Django-migrations
-state tracking, and `00_deploy.sh` is 20 lines you can read.
+The filesystem is the registry, and every file is safe to re-run. For small
+teams, this has fewer moving parts than Alembic or Django-style state
+tracking. `deploy.sh` has about 40 lines, and you can read all of them.

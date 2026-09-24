@@ -1,6 +1,6 @@
--- kita-db migration: 02_dba.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db core: 02_dba.sql
+-- tables: (none)
+-- DBA diagnostic views over pg_stat_*. Idempotent: safe to re-run.
 
 SET statement_timeout = 0;
 

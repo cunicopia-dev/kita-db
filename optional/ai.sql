@@ -1,9 +1,17 @@
--- kita-db migration: 10_chat.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: ai
+-- tables: kita_chat_conversations, kita_chat_limits, kita_chat_usage, kita_reports
+-- extends: nothing
+-- pairs with: kita-api (chat endpoints), kita-mcp-server (agent access to reports)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- LLM features: multi-turn chat history, per-tier daily chat limits (seeded
+-- free/pro), atomic check-and-increment usage metering, and a provenance
+-- ledger for generated reports (model, prompt hash, token usage, object
+-- storage pointer, reproducibility key).
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh ai
 
 SET statement_timeout = 0;
-
 -- ----------------------------------------------------------------------
 -- Function: app.check_and_increment_chatbot_usage
 CREATE OR REPLACE FUNCTION app.check_and_increment_chatbot_usage(p_user_id uuid, p_tier character varying DEFAULT 'free'::character varying, p_input_tokens integer DEFAULT 0, p_output_tokens integer DEFAULT 0) RETURNS TABLE(allowed boolean, remaining_messages integer, daily_limit integer, current_count integer, message text)
@@ -145,7 +153,7 @@ COMMENT ON TABLE app.kita_chat_usage IS 'Tracks daily chatbot usage per user for
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_conversations_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_conversations_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_chat_conversations
     ADD CONSTRAINT kita_chatbot_conversations_pkey PRIMARY KEY (id);
     END IF;
@@ -153,7 +161,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_limits_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_limits_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_chat_limits
     ADD CONSTRAINT kita_chatbot_limits_pkey PRIMARY KEY (tier_name);
     END IF;
@@ -161,7 +169,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_usage_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_chatbot_usage_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_chat_usage
     ADD CONSTRAINT kita_chatbot_usage_pkey PRIMARY KEY (id);
     END IF;
@@ -169,7 +177,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_chatbot_usage_user_date') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_chatbot_usage_user_date' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_chat_usage
     ADD CONSTRAINT uq_chatbot_usage_user_date UNIQUE (user_id, usage_date);
     END IF;
@@ -196,3 +204,62 @@ INSERT INTO app.kita_chat_limits (tier_name, daily_message_limit, daily_token_li
 VALUES ('free', 25, 50000, 'Free tier chat limits'),
        ('pro', 500, 2000000, 'Pro tier chat limits')
 ON CONFLICT (tier_name) DO NOTHING;
+
+-- ----------------------------------------------------------------------
+-- Table: app.kita_reports
+CREATE TABLE IF NOT EXISTS app.kita_reports (
+    report_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    report_type character varying(50) NOT NULL,
+    scope jsonb NOT NULL,
+    scope_hash character varying(16) NOT NULL,
+    scope_id character varying(100),
+    snapshot_date date NOT NULL,
+    snapshot_context jsonb,
+    content_preview jsonb NOT NULL,
+    confidence character varying(10) DEFAULT 'medium'::character varying NOT NULL,
+    object_bucket character varying(100) NOT NULL,
+    object_key character varying(500) NOT NULL,
+    object_version_id character varying(100),
+    data_citations jsonb,
+    input_data_hash character varying(64),
+    parent_report_ids uuid[],
+    model_id character varying(100) NOT NULL,
+    prompt_template_id character varying(50),
+    prompt_hash character varying(64),
+    model_params jsonb,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone,
+    processing_time_ms integer,
+    token_usage jsonb,
+    CONSTRAINT chk_confidence CHECK (((confidence)::text = ANY ((ARRAY['high'::character varying, 'medium'::character varying, 'low'::character varying])::text[])))
+);
+
+COMMENT ON TABLE app.kita_reports IS 'Canonical registry for LLM-generated reports. Full content lives in object storage (object_bucket/object_key).';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_reports_pkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_reports
+    ADD CONSTRAINT kita_reports_pkey PRIMARY KEY (report_id);
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'uq_reports_reproducible' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_reports
+    ADD CONSTRAINT uq_reports_reproducible UNIQUE (report_type, scope_hash, snapshot_date, input_data_hash);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_reports_dedup ON app.kita_reports USING btree (report_type, scope_hash, input_data_hash, snapshot_date);
+
+CREATE INDEX IF NOT EXISTS idx_reports_expires ON app.kita_reports USING btree (expires_at) WHERE (expires_at IS NOT NULL);
+
+CREATE INDEX IF NOT EXISTS idx_reports_parent ON app.kita_reports USING gin (parent_report_ids);
+
+CREATE INDEX IF NOT EXISTS idx_reports_scope_date ON app.kita_reports USING gin (scope jsonb_path_ops);
+
+CREATE INDEX IF NOT EXISTS idx_reports_scope_id ON app.kita_reports USING btree (scope_id) WHERE (scope_id IS NOT NULL);
+
+CREATE INDEX IF NOT EXISTS idx_reports_type_date ON app.kita_reports USING btree (report_type, snapshot_date DESC);

@@ -1,8 +1,39 @@
--- kita-db migration: 09_affiliates.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: affiliates
+-- tables: kita_affiliates, kita_affiliate_admins, kita_affiliate_clicks, kita_affiliate_commissions, kita_affiliate_customers
+-- extends: kita_users (+affiliate_code, +affiliate_id, +affiliate_attributed_at, +affiliate_attribution_method)
+-- pairs with: kita-affiliate -- read the rule below first
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- The full production affiliate shape: partner accounts with an application
+-- -> approval lifecycle, granular admin permissions, server-side click log,
+-- commissions (pending -> approved -> paid), lifetime customer attribution.
+--
+-- WHICH SCHEMA TO USE. Pick exactly one:
+--   - Running kita-affiliate's Python service? Apply kita-affiliate's
+--     schema.sql, NOT this pack. That service queries its own unprefixed
+--     tables (app.affiliates, fingerprint, referrer), which this pack does
+--     not match. kita-affiliate is authoritative for its own tables.
+--   - Writing your own affiliate code? Apply this pack.
+-- Never apply both.
+--
+-- Commissions are idempotent on transaction_id (the billing provider's
+-- payment/invoice id): a webhook replay cannot double-pay.
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh affiliates
 
 SET statement_timeout = 0;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS affiliate_code character varying(20);
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS affiliate_id uuid;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS affiliate_attributed_at timestamp with time zone;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS affiliate_attribution_method character varying(50);
+
+COMMENT ON COLUMN app.kita_users.affiliate_code IS 'Affiliate code that referred this user (set once, never changed)';
+
+COMMENT ON COLUMN app.kita_users.affiliate_attribution_method IS 'How was this user attributed: localstorage, ip_match, or manual';
+
+CREATE INDEX IF NOT EXISTS idx_user_details_affiliate ON app.kita_users USING btree (affiliate_id);
+
+CREATE INDEX IF NOT EXISTS idx_user_details_affiliate_code ON app.kita_users USING btree (affiliate_code);
 
 -- ----------------------------------------------------------------------
 -- Function: app.cleanup_old_affiliate_clicks
@@ -43,7 +74,7 @@ CREATE TABLE IF NOT EXISTS app.kita_affiliate_admins (
 
 COMMENT ON TABLE app.kita_affiliate_admins IS 'Users with access to affiliate admin dashboard';
 
-COMMENT ON COLUMN app.kita_affiliate_admins.email IS 'Must match JWT email from the auth provider auth';
+COMMENT ON COLUMN app.kita_affiliate_admins.email IS 'Must match the JWT email from the auth provider';
 
 -- ----------------------------------------------------------------------
 -- Table: app.kita_affiliate_clicks
@@ -69,7 +100,7 @@ CREATE TABLE IF NOT EXISTS app.kita_affiliate_commissions (
     commission_id uuid DEFAULT gen_random_uuid() NOT NULL,
     affiliate_id uuid NOT NULL,
     user_id uuid NOT NULL,
-    transaction_id uuid,
+    transaction_id character varying(255),
     payment_date timestamp with time zone NOT NULL,
     payment_amount numeric(10,2) NOT NULL,
     commission_rate numeric(5,2) NOT NULL,
@@ -87,7 +118,9 @@ CREATE TABLE IF NOT EXISTS app.kita_affiliate_commissions (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
 
-COMMENT ON TABLE app.kita_affiliate_commissions IS 'Commission record for every processed payment (initial + renewals)';
+COMMENT ON TABLE app.kita_affiliate_commissions IS 'Commission record for every processed payment (initial + renewals). Unique on transaction_id.';
+
+COMMENT ON COLUMN app.kita_affiliate_commissions.transaction_id IS 'Billing provider payment or invoice id (for example a Stripe invoice id). Unique: replays are no-ops.';
 
 COMMENT ON COLUMN app.kita_affiliate_commissions.commission_rate IS 'Rate at time of payment (allows future flexibility)';
 
@@ -154,8 +187,8 @@ CREATE TABLE IF NOT EXISTS app.kita_affiliates (
     agreed_to_terms boolean DEFAULT false,
     agreed_to_terms_at timestamp with time zone,
     affiliate_terms_version character varying(20) DEFAULT '1.0'::character varying,
-    tos_version character varying(20) DEFAULT '2.0.2'::character varying,
-    privacy_policy_version character varying(20) DEFAULT '2.0.2'::character varying
+    tos_version character varying(20),
+    privacy_policy_version character varying(20)
 );
 
 COMMENT ON TABLE app.kita_affiliates IS 'Affiliate partner accounts with lifetime commission tracking';
@@ -192,7 +225,7 @@ COMMENT ON COLUMN app.kita_affiliates.privacy_policy_version IS 'Version of Priv
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_admins_email_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_admins_email_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_admins
     ADD CONSTRAINT kita_affiliate_admins_email_key UNIQUE (email);
     END IF;
@@ -200,7 +233,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_admins_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_admins_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_admins
     ADD CONSTRAINT kita_affiliate_admins_pkey PRIMARY KEY (admin_id);
     END IF;
@@ -208,7 +241,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_clicks_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_clicks_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_clicks
     ADD CONSTRAINT kita_affiliate_clicks_pkey PRIMARY KEY (click_id);
     END IF;
@@ -216,7 +249,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_commissions_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_commissions_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_commissions
     ADD CONSTRAINT kita_affiliate_commissions_pkey PRIMARY KEY (commission_id);
     END IF;
@@ -224,7 +257,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_customers_affiliate_id_user_id_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_customers_affiliate_id_user_id_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_customers
     ADD CONSTRAINT kita_affiliate_customers_affiliate_id_user_id_key UNIQUE (affiliate_id, user_id);
     END IF;
@@ -232,7 +265,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_customers_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_customers_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliate_customers
     ADD CONSTRAINT kita_affiliate_customers_pkey PRIMARY KEY (attribution_id);
     END IF;
@@ -240,7 +273,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_affiliate_code_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_affiliate_code_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliates
     ADD CONSTRAINT kita_affiliates_affiliate_code_key UNIQUE (affiliate_code);
     END IF;
@@ -248,7 +281,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_email_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_email_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliates
     ADD CONSTRAINT kita_affiliates_email_key UNIQUE (email);
     END IF;
@@ -256,7 +289,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_affiliates
     ADD CONSTRAINT kita_affiliates_pkey PRIMARY KEY (affiliate_id);
     END IF;
@@ -296,16 +329,51 @@ CREATE INDEX IF NOT EXISTS idx_commissions_payment_date ON app.kita_affiliate_co
 
 CREATE INDEX IF NOT EXISTS idx_commissions_status ON app.kita_affiliate_commissions USING btree (status);
 
-CREATE INDEX IF NOT EXISTS idx_commissions_transaction ON app.kita_affiliate_commissions USING btree (transaction_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_affiliate_commissions_transaction ON app.kita_affiliate_commissions USING btree (transaction_id) WHERE (transaction_id IS NOT NULL);
 
 CREATE INDEX IF NOT EXISTS idx_commissions_user ON app.kita_affiliate_commissions USING btree (user_id);
 
+-- from 03_users.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_user_details_affiliate_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_users
+    ADD CONSTRAINT kita_user_details_affiliate_id_fkey FOREIGN KEY (affiliate_id) REFERENCES app.kita_affiliates(affiliate_id);
+    END IF;
+END $$;
 
+-- from 09_affiliates.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_clicks_affiliate_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_affiliate_clicks
+    ADD CONSTRAINT kita_affiliate_clicks_affiliate_id_fkey FOREIGN KEY (affiliate_id) REFERENCES app.kita_affiliates(affiliate_id);
+    END IF;
+END $$;
 
+-- from 09_affiliates.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_commissions_affiliate_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_affiliate_commissions
+    ADD CONSTRAINT kita_affiliate_commissions_affiliate_id_fkey FOREIGN KEY (affiliate_id) REFERENCES app.kita_affiliates(affiliate_id);
+    END IF;
+END $$;
 
+-- from 09_affiliates.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliate_customers_affiliate_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_affiliate_customers
+    ADD CONSTRAINT kita_affiliate_customers_affiliate_id_fkey FOREIGN KEY (affiliate_id) REFERENCES app.kita_affiliates(affiliate_id);
+    END IF;
+END $$;
 
-
-
-
-
-
+-- from 09_affiliates.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_affiliates_user_id_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_affiliates
+    ADD CONSTRAINT kita_affiliates_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.kita_users(user_id);
+    END IF;
+END $$;
