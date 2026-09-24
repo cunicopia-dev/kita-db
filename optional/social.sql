@@ -1,9 +1,16 @@
--- kita-db migration: 07_social.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: social
+-- tables: kita_social_post_log, kita_social_engagement_metrics
+-- extends: nothing
+-- pairs with: kita-twitter-bot (posts and logs), kita-brand (card templates)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- Outbound social post log (dedupe on post_type + source_ref + environment,
+-- design attribution per card template) and per-post engagement metrics.
+-- Provider-neutral columns.
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh social
 
 SET statement_timeout = 0;
-
 -- ----------------------------------------------------------------------
 -- Table: app.kita_social_engagement_metrics
 CREATE TABLE IF NOT EXISTS app.kita_social_engagement_metrics (
@@ -24,7 +31,7 @@ CREATE TABLE IF NOT EXISTS app.kita_social_engagement_metrics (
     CONSTRAINT kita_social_engagement_metrics_environment_check CHECK (((environment)::text = ANY ((ARRAY['dev'::character varying, 'prod'::character varying])::text[])))
 );
 
-COMMENT ON TABLE app.kita_social_engagement_metrics IS 'Per-post engagement metrics fetched daily from the X API. Upserted for 7 days after posting; last_fetched_at shows freshness.';
+COMMENT ON TABLE app.kita_social_engagement_metrics IS 'Per-post engagement metrics fetched daily from the provider API. Upserted for 7 days after posting; last_fetched_at shows freshness.';
 
 COMMENT ON COLUMN app.kita_social_engagement_metrics.engagement_rate IS 'Total engagements divided by impressions at last fetch. NULL when impressions is 0.';
 
@@ -34,7 +41,7 @@ CREATE TABLE IF NOT EXISTS app.kita_social_post_log (
     id integer NOT NULL,
     post_id character varying(25) NOT NULL,
     post_content text NOT NULL,
-    s3_image_url text,
+    image_url text,
     post_type character varying(50) NOT NULL,
     source_ref character varying(25),
     source_table character varying(100),
@@ -55,7 +62,7 @@ COMMENT ON TABLE app.kita_social_post_log IS 'Log of all posts posted by the soc
 
 COMMENT ON COLUMN app.kita_social_post_log.post_id IS 'social API post ID returned after successful posting';
 
-COMMENT ON COLUMN app.kita_social_post_log.s3_image_url IS 'S3 URL for any associated images (charts, graphics, etc.)';
+COMMENT ON COLUMN app.kita_social_post_log.image_url IS 'URL of any attached image (card, chart, graphic).';
 
 COMMENT ON COLUMN app.kita_social_post_log.post_type IS 'Type of post: news_summary, blog_post, general, announcement, etc.';
 
@@ -65,14 +72,14 @@ COMMENT ON COLUMN app.kita_social_post_log.environment IS 'Environment where pos
 
 COMMENT ON COLUMN app.kita_social_post_log.template_id IS 'Manifest template id that rendered the card (card_dark, card_light, ...). NULL for rows predating design tracking.';
 
-COMMENT ON COLUMN app.kita_social_post_log.variant_class IS 'Ledger ground the card rendered on: empty string = paper (default), v-center, v-ink. NULL for rows predating design tracking.';
+COMMENT ON COLUMN app.kita_social_post_log.variant_class IS 'Template variant the card rendered with. Empty string = default. NULL for rows predating design tracking.';
 
 -- ----------------------------------------------------------------------
 -- View: app.kita_social_design_performance
 CREATE OR REPLACE VIEW app.kita_social_design_performance AS
  SELECT h.post_type,
     h.template_id,
-    COALESCE(NULLIF(h.variant_class, ''::text), 'paper'::text) AS ground,
+    COALESCE(NULLIF(h.variant_class, ''::text), 'default'::text) AS variant,
     count(*) AS posts,
     round(avg(m.likes), 2) AS avg_likes,
     round(avg(m.replies), 2) AS avg_replies,
@@ -83,7 +90,7 @@ CREATE OR REPLACE VIEW app.kita_social_design_performance AS
    FROM (app.kita_social_post_log h
      LEFT JOIN app.kita_social_engagement_metrics m USING (post_id))
   WHERE (h.template_id IS NOT NULL)
-  GROUP BY h.post_type, h.template_id, COALESCE(NULLIF(h.variant_class, ''::text), 'paper'::text);
+  GROUP BY h.post_type, h.template_id, COALESCE(NULLIF(h.variant_class, ''::text), 'default'::text);
 
 COMMENT ON VIEW app.kita_social_design_performance IS 'Engagement per card design. Compare on avg_engagement_rate, not the raw counts. Rows appear only once a post has been written with design attribution.';
 
@@ -101,7 +108,7 @@ ALTER TABLE ONLY app.kita_social_post_log ALTER COLUMN id SET DEFAULT nextval('a
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_engagement_metrics_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_engagement_metrics_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_social_engagement_metrics
     ADD CONSTRAINT kita_social_engagement_metrics_pkey PRIMARY KEY (post_id);
     END IF;
@@ -109,7 +116,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_history_log_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_history_log_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_social_post_log
     ADD CONSTRAINT kita_social_history_log_pkey PRIMARY KEY (id);
     END IF;
@@ -117,7 +124,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_history_log_post_id_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_social_history_log_post_id_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_social_post_log
     ADD CONSTRAINT kita_social_history_log_post_id_key UNIQUE (post_id);
     END IF;

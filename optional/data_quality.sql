@@ -1,9 +1,20 @@
--- kita-db migration: 11_data_quality.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: data_quality
+-- tables: kita_dq_rules, kita_dq_results, kita_function_log
+-- extends: nothing
+-- pairs with: kita-batch (scheduled sweeps), kita-lakehouse (checks on model tables)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- SQL-first data quality framework. Register a rule as a query that returns
+-- violating rows; dq_run_rule / dq_run_group / dq_run_all / dq_run_for_table
+-- execute and persist results. kita_dq_results is partitioned by month on
+-- check_date: this file creates the current month plus the next two, so
+-- re-run it monthly (a kita-batch job or pg_cron) to keep partitions ahead.
+-- kita_function_log records dq_run_all sweeps.
+-- (kita_dq_results_YYYY_MM partitions are not counted as tables.)
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh data_quality
 
 SET statement_timeout = 0;
-
 -- ----------------------------------------------------------------------
 -- Function: app.dq_get_recent_failures
 CREATE OR REPLACE FUNCTION app.dq_get_recent_failures(p_hours integer DEFAULT 24, p_limit integer DEFAULT 50) RETURNS TABLE(rule_id integer, rule_name character varying, rule_group character varying, target_table character varying, severity character varying, result_level character varying, violation_count bigint, sample_violations jsonb, check_time timestamp with time zone, execution_ms integer)
@@ -370,7 +381,7 @@ CREATE TABLE IF NOT EXISTS app.kita_dq_rules (
 
 COMMENT ON TABLE app.kita_dq_rules IS 'Registry of data quality rules. SQL-first with optional Python escape hatch.';
 
-COMMENT ON COLUMN app.kita_dq_rules.rule_name IS 'Unique identifier for the rule (e.g., 8k_processing_latency)';
+COMMENT ON COLUMN app.kita_dq_rules.rule_name IS 'Unique identifier for the rule (e.g., orders_freshness)';
 
 COMMENT ON COLUMN app.kita_dq_rules.rule_group IS 'Logical grouping: freshness, completeness, validity, uniqueness, consistency';
 
@@ -380,7 +391,7 @@ COMMENT ON COLUMN app.kita_dq_rules.check_type IS 'Category: freshness, complete
 
 COMMENT ON COLUMN app.kita_dq_rules.check_sql IS 'SQL query that returns rows violating the rule. Empty result = pass.';
 
-COMMENT ON COLUMN app.kita_dq_rules.check_function IS 'Optional Python function path for complex validation (e.g., backend.shared.dq.checks.validate_llm_output)';
+COMMENT ON COLUMN app.kita_dq_rules.check_function IS 'Optional Python function path for complex validation (e.g., myapp.dq.checks.validate_llm_output)';
 
 COMMENT ON COLUMN app.kita_dq_rules.threshold_type IS 'How to interpret thresholds: count (absolute) or percent (relative to table size)';
 
@@ -450,7 +461,7 @@ ALTER TABLE ONLY app.kita_dq_rules ALTER COLUMN id SET DEFAULT nextval('app.kita
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_results_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_results_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_dq_results
     ADD CONSTRAINT kita_data_quality_results_pkey PRIMARY KEY (id, check_date);
     END IF;
@@ -458,7 +469,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_rules_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_rules_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_dq_rules
     ADD CONSTRAINT kita_data_quality_rules_pkey PRIMARY KEY (id);
     END IF;
@@ -466,7 +477,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_rules_rule_name_key') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_data_quality_rules_rule_name_key' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_dq_rules
     ADD CONSTRAINT kita_data_quality_rules_rule_name_key UNIQUE (rule_name);
     END IF;
@@ -511,3 +522,35 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+
+-- ----------------------------------------------------------------------
+-- Table: app.kita_function_log
+CREATE TABLE IF NOT EXISTS app.kita_function_log (
+    execution_id integer NOT NULL,
+    schema_name text NOT NULL,
+    function_name text NOT NULL,
+    datetime_executed timestamp without time zone NOT NULL,
+    user_executed text
+);
+
+CREATE SEQUENCE IF NOT EXISTS app.kita_function_log_execution_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE app.kita_function_log_execution_id_seq OWNED BY app.kita_function_log.execution_id;
+
+ALTER TABLE ONLY app.kita_function_log ALTER COLUMN execution_id SET DEFAULT nextval('app.kita_function_log_execution_id_seq'::regclass);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_function_log_pkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_function_log
+    ADD CONSTRAINT kita_function_log_pkey PRIMARY KEY (execution_id);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_kita_execution_id ON app.kita_function_log USING btree (execution_id);

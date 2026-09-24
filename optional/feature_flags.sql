@@ -1,8 +1,26 @@
--- kita-db migration: 04_feature_flags.sql
--- Part of Keith's Information Technology Architecture (kita).
--- Idempotent: safe to re-run (IF NOT EXISTS / CREATE OR REPLACE / ON CONFLICT DO NOTHING).
+-- kita-db optional pack: feature_flags
+-- tables: kita_feature_flags, kita_route_features
+-- extends: kita_users (+feature_version, +feature_flags)
+-- pairs with: kita-auth (route gating), kita-web (beta/main switches)
+-- requires: core only (apply core/ first; no other pack needed)
+--
+-- Feature flag registry (tier gating, beta/main switches, rollout percentage)
+-- and a route -> flag map for database-driven route access. Per-user overrides
+-- live on kita_users.feature_flags; they win over version and tier.
+--
+-- Idempotent: safe to re-run. Apply with ./deploy.sh feature_flags
 
 SET statement_timeout = 0;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS feature_version character varying(50) DEFAULT 'main'::character varying;
+ALTER TABLE app.kita_users ADD COLUMN IF NOT EXISTS feature_flags jsonb DEFAULT '{}'::jsonb;
+
+COMMENT ON COLUMN app.kita_users.feature_version IS 'main (production) or beta (testing). Controls which features are enabled.';
+
+COMMENT ON COLUMN app.kita_users.feature_flags IS 'Per-user overrides: {"feature_key": true/false}. Highest priority in feature evaluation.';
+
+CREATE INDEX IF NOT EXISTS idx_user_details_feature_flags ON app.kita_users USING gin (feature_flags);
+
+CREATE INDEX IF NOT EXISTS idx_user_details_feature_version ON app.kita_users USING btree (feature_version);
 
 -- ----------------------------------------------------------------------
 -- Table: app.kita_feature_flags
@@ -25,15 +43,7 @@ CREATE TABLE IF NOT EXISTS app.kita_feature_flags (
 
 COMMENT ON TABLE app.kita_feature_flags IS 'Central registry of all feature flags. Controls which features are available to which users based on version (beta/main), tier (free/pro), and rollout percentage.';
 
-COMMENT ON COLUMN app.kita_feature_flags.feature_metadata IS 'Rate limiting metadata format:
-{
-  "tier_name": {
-    "daily_limit": <max requests per 24 hours>,
-    "hourly_limit": <max requests per hour>,
-    "burst_limit": <reserved for future burst detection>,
-    "description": "<notes about this configuration>"
-  }
-}';
+COMMENT ON COLUMN app.kita_feature_flags.feature_metadata IS 'Free-form per-flag config (jsonb). API rate limits no longer live here: see kita_app_settings key api_rate_limits (api_platform pack).';
 
 -- ----------------------------------------------------------------------
 -- Table: app.kita_route_features
@@ -50,7 +60,7 @@ COMMENT ON COLUMN app.kita_route_features.feature_key IS 'Feature flag key requi
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_feature_flags_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_feature_flags_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_feature_flags
     ADD CONSTRAINT kita_feature_flags_pkey PRIMARY KEY (feature_key);
     END IF;
@@ -58,7 +68,7 @@ END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_route_features_pkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_route_features_pkey' AND connamespace = 'app'::regnamespace) THEN
         ALTER TABLE ONLY app.kita_route_features
     ADD CONSTRAINT kita_route_features_pkey PRIMARY KEY (route_path, feature_key);
     END IF;
@@ -74,20 +84,11 @@ CREATE INDEX IF NOT EXISTS idx_route_features_key ON app.kita_route_features USI
 
 CREATE INDEX IF NOT EXISTS idx_route_features_path ON app.kita_route_features USING btree (route_path);
 
-
-
--- --------------------------------------------------------------------------
--- Seed: api_rate_limiting flag (consumed by check_api_rate_limit() and the
--- kita_api_rate_limit_status view). Per-tier limits live in feature_metadata.
--- --------------------------------------------------------------------------
-INSERT INTO app.kita_feature_flags
-    (feature_key, feature_name, description, required_tier, beta_enabled, main_enabled,
-     rollout_percentage, feature_metadata, category)
-VALUES
-    ('api_rate_limiting', 'API rate limiting',
-     'Per-tier API rate limits. Read by app.check_api_rate_limit().',
-     'free', false, true, 100,
-     '{"free": {"daily_limit": 1000, "hourly_limit": 100},
-       "pro": {"daily_limit": 100000, "hourly_limit": 10000}}'::jsonb,
-     'platform')
-ON CONFLICT (feature_key) DO NOTHING;
+-- from 04_feature_flags.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'kita_route_features_feature_key_fkey' AND connamespace = 'app'::regnamespace) THEN
+        ALTER TABLE ONLY app.kita_route_features
+    ADD CONSTRAINT kita_route_features_feature_key_fkey FOREIGN KEY (feature_key) REFERENCES app.kita_feature_flags(feature_key) ON DELETE CASCADE;
+    END IF;
+END $$;
