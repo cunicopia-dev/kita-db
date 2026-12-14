@@ -227,3 +227,10 @@ Also changed during the split:
 | `source_accession_number` | `source_ref` |
 | `symbol` / `accession_number` (seo_pages) | `entity_key` / `external_ref` |
 | `firebase_jwt` (auth_method) | `jwt` |
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+If you build on kita-db, keep the NOTICE with your copy.
+
+kita-db is part of [kita](https://github.com/cunicopia-dev/kita), a kit of small parts for building micro-SaaS.
